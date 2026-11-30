@@ -115,6 +115,26 @@ schedule-task 'brew update' daily
 schedule-task 'cleanup-all' 03:00
 ```
 
+### Terraform cache across all repositories
+
+`cleanup-terraform-cache` (`bin/cleanup-terraform-cache`) finds every
+`.terraform` and `.terragrunt-cache` folder under `~/Work/repos`, or under the
+directories you pass, and lists them largest first with a total. It only
+deletes with `--delete`, and then asks you to type `yes` unless `--yes` is
+given.
+
+```bash
+cleanup-terraform-cache                          # list only
+cleanup-terraform-cache ~/Work/repos/xpoz .      # other roots
+cleanup-terraform-cache --delete                 # list, confirm, delete
+cleanup-terraform-cache -d -x '*/some-repo/*'    # delete all but one repo
+```
+
+A cache folder that holds a local state file (`*.tfstate` outside
+`.terraform/`) is listed but never deleted. Deleted folders come back with
+`terraform init`; the selected workspace resets to `default`, so re-select it
+before the next plan if you use workspaces.
+
 ## AWS CLI helpers
 
 AWS helpers wrap common CLI operations with sensible defaults and readable output.
@@ -224,7 +244,7 @@ operation to run backups from a browser.
 ```text
 shell/       shared aliases and functions
 config/      safe examples, never your private values
-bin/         installer, backup worker, CLI and scheduler installer
+bin/         installer, backup worker, CLI, scheduler installer, Terraform cache cleanup
 service/     macOS launchd template
 web/         localhost dashboard
 lib/         shared shell helpers

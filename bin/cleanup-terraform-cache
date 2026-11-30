@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# Locate, and optionally delete, Terraform and Terragrunt cache folders
+# (.terraform and .terragrunt-cache). Bash 3.2 compatible.
+set -Eeuo pipefail
+
+DEFAULT_ROOT="$HOME/Work/repos"
+
+usage() {
+  cat <<EOF
+usage: cleanup-terraform-cache [options] [ROOT...]
+
+Lists every .terraform and .terragrunt-cache folder under each ROOT
+(default: $DEFAULT_ROOT), largest first. Nothing is deleted unless
+--delete is given.
+
+  -d, --delete         delete the folders that were found (asks first)
+  -y, --yes            with --delete, skip the confirmation prompt
+  -x, --exclude GLOB   skip folders whose path matches GLOB; repeatable,
+                       for example: -x '*/some-repo/*'
+  -h, --help           show this help
+
+A cache folder that holds a local state file (*.tfstate outside
+.terraform/) is listed but never deleted. After a delete, run
+"terraform init" again and re-select the workspace if you use workspaces.
+EOF
+}
+
+die() {
+  printf 'cleanup-terraform-cache: %s\n' "$1" >&2
+  exit "${2:-1}"
+}
+
+delete=0
+assume_yes=0
+roots=()
+excludes=()
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -d|--delete) delete=1 ;;
+    -y|--yes) assume_yes=1 ;;
+    -x|--exclude)
+      [ "$#" -ge 2 ] || die "$1 needs a glob pattern" 2
+      excludes+=("$2")
+      shift
+      ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; while [ "$#" -gt 0 ]; do roots+=("$1"); shift; done; break ;;
+    -*) usage >&2; die "unknown option: $1" 2 ;;
+    *) roots+=("$1") ;;
+  esac
+  shift
+done
+
+[ "${#roots[@]}" -gt 0 ] || roots=("$DEFAULT_ROOT")
+for root in "${roots[@]}"; do
+  [ -d "$root" ] || die "not a directory: $root"
+done
+
+is_excluded() {
+  local pattern
+  # The ${array[@]+...} form keeps "set -u" quiet on an empty array in Bash 3.2.
+  for pattern in ${excludes[@]+"${excludes[@]}"}; do
+    # shellcheck disable=SC2254  # the pattern is meant to be matched as a glob
+    case "$1" in $pattern) return 0 ;; esac
+  done
+  return 1
+}
+
+# Real state lives next to the configuration, never inside .terraform/ (the
+# terraform.tfstate there only records which backend is configured). A
+# Terragrunt cache can hold real state when the unit uses a local backend.
+has_local_state() {
+  [ -n "$(find "$1" -type f \( -name '*.tfstate' -o -name '*.tfstate.backup' \) \
+    ! -path '*/.terraform/*' -print 2>/dev/null | head -n 1)" ]
+}
+
+human_kb() {
+  awk -v kb="$1" 'BEGIN {
+    value = kb; unit = "K"
+    if (value >= 1024) { value /= 1024; unit = "M" }
+    if (value >= 1024) { value /= 1024; unit = "G" }
+    if (unit == "K") printf "%d%s", value, unit
+    else printf "%.1f%s", value, unit
+  }'
+}
+
+tilde='~'
+pretty() {
+  printf '%s' "${1/#$HOME/$tilde}"
+}
+
+find_cache_dirs() {
+  local root
+  for root in "${roots[@]}"; do
+    [ "$root" = / ] || root="${root%/}"
+    # -prune stops at the first match, so a .terraform nested in a
+    # .terragrunt-cache is counted once, as part of its parent.
+    find "$root" -type d \( -name .terraform -o -name .terragrunt-cache \) \
+      -prune -print0 2>/dev/null || true
+  done
+}
+
+list="$(mktemp "${TMPDIR:-/tmp}/terraform-cache.XXXXXX")"
+trap 'rm -f "$list"' EXIT
+
+# One line per folder: size in KB, kind (cache|state), path.
+find_cache_dirs | while IFS= read -r -d '' dir; do
+  case "$dir" in *$'\n'*|*$'\t'*) continue ;; esac
+  is_excluded "$dir" && continue
+  kb="$(du -sk "$dir" 2>/dev/null | awk 'NR == 1 { print $1 }')" || true
+  kind=cache
+  has_local_state "$dir" && kind=state
+  printf '%s\t%s\t%s\n' "${kb:-0}" "$kind" "$dir"
+done | sort -rn > "$list"
+
+found=0
+kept=0
+total_kb=0
+while IFS=$'\t' read -r kb kind dir; do
+  found=$((found + 1))
+  total_kb=$((total_kb + kb))
+  note=''
+  if [ "$kind" = state ]; then
+    kept=$((kept + 1))
+    note='  (holds local state, never deleted)'
+  fi
+  printf '%8s  %s%s\n' "$(human_kb "$kb")" "$(pretty "$dir")" "$note"
+done < "$list"
+
+if [ "$found" -eq 0 ]; then
+  printf 'No Terraform cache folders found.\n'
+  exit 0
+fi
+
+printf '\n%s folder(s), %s in total.\n' "$found" "$(human_kb "$total_kb")"
+
+if [ "$delete" -ne 1 ]; then
+  printf 'Run again with --delete to remove them.\n'
+  exit 0
+fi
+
+deletable=$((found - kept))
+if [ "$deletable" -eq 0 ]; then
+  printf 'Nothing to delete.\n'
+  exit 0
+fi
+
+if [ "$assume_yes" -ne 1 ]; then
+  printf 'Delete %s folder(s)? Type yes to continue: ' "$deletable" >&2
+  IFS= read -r reply || reply=''
+  if [ "$reply" != yes ]; then
+    printf 'Cancelled.\n' >&2
+    exit 1
+  fi
+fi
+
+deleted=0
+failed=0
+freed_kb=0
+while IFS=$'\t' read -r kb kind dir; do
+  [ "$kind" = cache ] || continue
+  if rm -rf -- "$dir"; then
+    deleted=$((deleted + 1))
+    freed_kb=$((freed_kb + kb))
+  else
+    failed=$((failed + 1))
+  fi
+done < "$list"
+
+printf 'Deleted %s folder(s), freed %s.\n' "$deleted" "$(human_kb "$freed_kb")"
+[ "$failed" -eq 0 ] || die "$failed folder(s) could not be deleted"
