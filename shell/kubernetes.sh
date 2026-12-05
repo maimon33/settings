@@ -13,6 +13,10 @@ _kube_context() {
   kubectl config current-context 2>/dev/null
 }
 
+_kube_context_exists() {
+  kubectl config get-contexts "$1" -o name 2>/dev/null | grep -Fx -- "$1" >/dev/null
+}
+
 _kube_namespace() {
   local namespace
   namespace="$(kubectl config view --minify -o 'jsonpath={..namespace}' 2>/dev/null)"
@@ -60,8 +64,19 @@ Command shortcuts
 Navigation
   kwhere                    current context and namespace
   kctx [CONTEXT]            list/switch contexts (fzf picker when available)
+  kctx current              print the current context
+  kctx show [CONTEXT]       inspect a context without exposing credentials
+  kctx export [CTX] FILE    export portable context kubeconfig (mode 600)
+  kctx rename OLD NEW       rename a context after confirmation
+  kctx delete CONTEXT       delete a non-current context after confirmation
+  kctx namespace [CTX] NS   validate and set a context's default namespace
+  kctx create NAME CLUSTER USER [NS]
+                            create a context from existing kubeconfig entries
+  kctx --import FILE        merge a kubeconfig file into the current kubeconfig
+                            example: kctx --import qa.config
+  kctx help                 context-management command help
   kns [NAMESPACE]           show/switch the current context's namespace
-  kconfig-export FILE       export the minified, flattened kubeconfig (mode 600)
+  kconfig-export FILE       export current context (compatibility shortcut)
 
 Discovery
   kg ARGS...                kubectl get
@@ -123,6 +138,9 @@ Monitoring and analysis
   kpending [NS]             describe every pending pod
   kresources [NS]           requests/limits by container (requires jq)
   kcapacity                 node allocatable/capacity overview
+  khpa [DEPLOYMENT]         HPA status summary or list
+  khpa-status DEPLOYMENT    formatted HPA status with metrics
+  khpa-detail DEPLOYMENT    full HPA spec and conditions
   khealth [NS]              compact cluster and workload health report
   kdiagnose TARGET [NS]     get, describe, related events, and recent logs
   kcan VERB RESOURCE [NS]   RBAC check
@@ -174,9 +192,24 @@ kwhere() {
 
 kctx() {
   _kube_need kubectl || return
-  local context
+  local context command
   if [ "$#" -gt 0 ]; then
-    context="$1"
+    command="$1"; shift
+    case "$command" in
+      list) kubectl config get-contexts "$@"; return ;;
+      current) [ "$#" -eq 0 ] || { printf 'usage: kctx current\n' >&2; return 2; }; _kube_context; return ;;
+      use) [ "$#" -eq 1 ] || { printf 'usage: kctx use CONTEXT\n' >&2; return 2; }; context="$1" ;;
+      show) kctx-show "$@"; return ;;
+      export) kctx-export "$@"; return ;;
+      rename) kctx-rename "$@"; return ;;
+      delete) kctx-delete "$@"; return ;;
+      namespace|ns) kctx-namespace "$@"; return ;;
+      create) kctx-create "$@"; return ;;
+      import|--import) kctx-import "$@"; return ;;
+      help|-h|--help) kctx-help; return ;;
+      -*) kctx-usage; return 2 ;;
+      *) [ "$#" -eq 0 ] || { kctx-usage; return 2; }; context="$command" ;;
+    esac
   elif command -v fzf >/dev/null 2>&1 && [ -t 0 ]; then
     context="$(kubectl config get-contexts -o name | fzf --prompt='context> ' --height=40%)" || return
     [ -n "$context" ] || return
@@ -185,6 +218,215 @@ kctx() {
     return
   fi
   kubectl config use-context "$context" && kwhere
+}
+
+_kctx_usage_text() {
+  cat <<'EOF'
+Context management
+  kctx                       list contexts (or pick one with fzf)
+  kctx CONTEXT               switch context
+  kctx list                  list contexts
+  kctx current               print current context
+  kctx show [CONTEXT]        show the selected/current context (credentials redacted)
+  kctx export [CTX] FILE     write a self-contained credential-bearing kubeconfig
+  kctx --import FILE         merge a kubeconfig file into the current kubeconfig
+                             example: kctx --import qa.config
+  kctx import FILE           same as --import
+  kctx rename OLD NEW        rename a context
+  kctx delete CONTEXT        delete a context (current context is protected)
+  kctx namespace [CTX] NS    set a context's default namespace
+  kctx create NAME CLUSTER USER [NAMESPACE]
+                             create from existing cluster and user entries
+
+Standalone forms are also available: kctx-show, kctx-export, kctx-import,
+kctx-rename, kctx-delete, kctx-namespace, and kctx-create.
+EOF
+}
+
+kctx-help() {
+  _kctx_usage_text
+}
+
+kctx-usage() {
+  _kctx_usage_text >&2
+}
+
+kctx-show() {
+  _kube_need kubectl || return
+  [ "$#" -le 1 ] || { printf 'usage: kctx-show [CONTEXT]\n' >&2; return 2; }
+  local context="${1:-$(_kube_context)}"
+  [ -n "$context" ] || { printf 'kctx-show: no current context\n' >&2; return 1; }
+  _kube_context_exists "$context" || { printf 'kctx-show: context not found: %s\n' "$context" >&2; return 1; }
+  kubectl config get-contexts "$context" || return
+  kubectl --context "$context" config view --minify
+}
+
+kctx-export() {
+  _kube_need kubectl || return
+  [ "$#" -ge 1 ] && [ "$#" -le 2 ] || { printf 'usage: kctx-export [CONTEXT] FILE\n' >&2; return 2; }
+  local context output tmp
+  if [ "$#" -eq 1 ]; then context="$(_kube_context)"; output="$1"
+  else context="$1"; output="$2"; fi
+  [ -n "$context" ] || { printf 'kctx-export: no current context\n' >&2; return 1; }
+  [ ! -e "$output" ] || {
+    printf 'kctx-export: refusing to overwrite existing file: %s\n' "$output" >&2
+    return 1
+  }
+  _kube_context_exists "$context" || {
+    printf 'kctx-export: context not found: %s\n' "$context" >&2
+    return 1
+  }
+  tmp="$(mktemp "${output}.tmp.XXXXXX")" || return
+  if (umask 077; kubectl --context "$context" config view --minify --flatten --raw >"$tmp"); then
+    chmod 600 "$tmp" && mv -f "$tmp" "$output"
+    printf 'Exported credential-bearing context %s to %s (mode 600).\n' "$context" "$output"
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+kctx-rename() {
+  _kube_need kubectl || return
+  [ "$#" -eq 2 ] || { printf 'usage: kctx-rename OLD_NAME NEW_NAME\n' >&2; return 2; }
+  _kube_context_exists "$1" || { printf 'kctx-rename: context not found: %s\n' "$1" >&2; return 1; }
+  if _kube_context_exists "$2"; then
+    printf 'kctx-rename: destination context already exists: %s\n' "$2" >&2
+    return 1
+  fi
+  _kube_confirm "Rename kubeconfig context $1 to $2?" || return
+  kubectl config rename-context "$1" "$2"
+}
+
+kctx-delete() {
+  _kube_need kubectl || return
+  [ "$#" -eq 1 ] || { printf 'usage: kctx-delete CONTEXT\n' >&2; return 2; }
+  local current
+  current="$(_kube_context)"
+  [ "$1" != "$current" ] || {
+    printf 'kctx-delete: refusing to delete the current context; switch contexts first.\n' >&2
+    return 1
+  }
+  _kube_context_exists "$1" || { printf 'kctx-delete: context not found: %s\n' "$1" >&2; return 1; }
+  kubectl config get-contexts "$1" || return
+  _kube_confirm "Delete context $1 from kubeconfig? Cluster and user entries are retained." || return
+  kubectl config delete-context "$1"
+}
+
+kctx-namespace() {
+  _kube_need kubectl || return
+  [ "$#" -ge 1 ] && [ "$#" -le 2 ] || { printf 'usage: kctx-namespace [CONTEXT] NAMESPACE\n' >&2; return 2; }
+  local context namespace
+  if [ "$#" -eq 1 ]; then context="$(_kube_context)"; namespace="$1"
+  else context="$1"; namespace="$2"; fi
+  [ -n "$context" ] || { printf 'kctx-namespace: no current context\n' >&2; return 1; }
+  kubectl --context "$context" get namespace "$namespace" >/dev/null || return
+  _kube_confirm "Set default namespace for context $context to $namespace?" || return
+  kubectl config set-context "$context" --namespace="$namespace" >/dev/null
+  printf '%s / %s\n' "$context" "$namespace"
+}
+
+kctx-create() {
+  _kube_need kubectl || return
+  [ "$#" -ge 3 ] && [ "$#" -le 4 ] || { printf 'usage: kctx-create NAME CLUSTER USER [NAMESPACE]\n' >&2; return 2; }
+  local name="$1" cluster="$2" user="$3" namespace="${4:-default}"
+  kubectl config get-clusters | grep -Fx -- "$cluster" >/dev/null || {
+    printf 'kctx-create: cluster entry not found: %s\n' "$cluster" >&2; return 1;
+  }
+  kubectl config get-users | grep -Fx -- "$user" >/dev/null || {
+    printf 'kctx-create: user entry not found: %s\n' "$user" >&2; return 1;
+  }
+  if _kube_context_exists "$name"; then
+    printf 'kctx-create: context already exists: %s\n' "$name" >&2; return 1
+  fi
+  _kube_confirm "Create context $name (cluster=$cluster, user=$user, namespace=$namespace)?" || return
+  kubectl config set-context "$name" --cluster="$cluster" --user="$user" --namespace="$namespace"
+}
+
+kctx-import() {
+  if [ "$#" -ne 1 ]; then
+    kctx-usage
+    return 2
+  fi
+  if [ ! -f "$1" ] || [ ! -r "$1" ]; then
+    printf 'kctx-import: file not found: %s\n' "$1" >&2
+    kctx-usage
+    return 2
+  fi
+
+  _kube_need kubectl || return
+
+  local src src_dir dest dest_dir names name context_count only_context
+  local imported_names current_context target prompt tmp write_status
+  src_dir="$(cd -- "$(dirname -- "$1")" && pwd)" || return
+  src="$src_dir/$(basename -- "$1")"
+  dest="${KUBECONFIG:-$HOME/.kube/config}"
+  case "$dest" in
+    *:*)
+      printf 'kctx-import: KUBECONFIG lists multiple files. Point it at one file and retry.\n' >&2
+      return 1
+      ;;
+  esac
+  dest_dir="$(dirname -- "$dest")"
+  mkdir -p -- "$dest_dir" || return
+  dest_dir="$(cd -- "$dest_dir" && pwd)" || return
+  dest="$dest_dir/$(basename -- "$dest")"
+  if [ "$src" = "$dest" ]; then
+    printf 'kctx-import: source and destination are the same file: %s\n' "$src" >&2
+    return 1
+  fi
+
+  kubectl --kubeconfig="$src" config view >/dev/null || {
+    printf 'kctx-import: not a kubeconfig: %s\n' "$src" >&2
+    return 1
+  }
+  names="$(kubectl --kubeconfig="$src" config get-contexts -o name)" || return
+  context_count=0
+  only_context=
+  imported_names=
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    context_count=$((context_count + 1))
+    only_context="$name"
+    imported_names="${imported_names}${imported_names:+ }$name"
+  done <<EOF
+$names
+EOF
+  [ "$context_count" -gt 0 ] || {
+    printf 'kctx-import: no contexts in %s\n' "$src" >&2
+    return 1
+  }
+  current_context="$(kubectl --kubeconfig="$src" config current-context 2>/dev/null || true)"
+  target=
+  if [ "$context_count" -eq 1 ]; then
+    target="$only_context"
+  elif [ -n "$current_context" ]; then
+    target="$current_context"
+  fi
+
+  prompt="Import $src into $dest? Contexts: $imported_names."
+  if [ -n "$target" ]; then
+    prompt="$prompt Same-named clusters, users, and contexts are replaced. Switch to context $target."
+  else
+    prompt="$prompt Same-named clusters, users, and contexts are replaced. Current context stays unchanged."
+  fi
+  _kube_confirm "$prompt" || return
+
+  tmp="$(mktemp "${dest}.tmp.XXXXXX")" || return
+  write_status=0
+  (umask 077; KUBECONFIG="$src:$dest" kubectl config view --flatten --raw >"$tmp") || write_status=$?
+  if [ "$write_status" -ne 0 ]; then
+    rm -f "$tmp"
+    return "$write_status"
+  fi
+  chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
+  printf 'Imported %s into %s (%s).\n' "$src" "$dest" "$imported_names"
+  if [ -n "$target" ]; then
+    kubectl config use-context "$target" && kwhere
+  else
+    kwhere
+  fi
 }
 
 kns() {
@@ -202,18 +444,8 @@ kns() {
 }
 
 kconfig-export() {
-  _kube_need kubectl || return
   [ "$#" -eq 1 ] || { printf 'usage: kconfig-export FILE\n' >&2; return 2; }
-  local output tmp
-  output="$1"
-  tmp="$(mktemp "${output}.tmp.XXXXXX")" || return
-  if (umask 077; kubectl config view --minify --flatten --raw >"$tmp"); then
-    chmod 600 "$tmp" && mv -f "$tmp" "$output"
-    printf 'Wrote credential-bearing kubeconfig: %s\n' "$output"
-  else
-    rm -f "$tmp"
-    return 1
-  fi
+  kctx-export "$1"
 }
 
 kg() { kubectl get "$@"; }
@@ -631,6 +863,69 @@ kwatch() {
 krestarts() {
   local namespace="${1:-$(_kube_namespace)}"
   kubectl get pods -n "$namespace" -o custom-columns='POD:.metadata.name,READY:.status.containerStatuses[*].ready,RESTARTS:.status.containerStatuses[*].restartCount,REASON:.status.containerStatuses[*].state.waiting.reason,NODE:.spec.nodeName' --sort-by='.status.containerStatuses[0].restartCount'
+}
+
+khpa() {
+  _kube_need kubectl || return
+  [ "$#" -le 1 ] || { printf 'usage: khpa [DEPLOYMENT]\n' >&2; return 2; }
+  local namespace="${1:-$(_kube_namespace)}" filter="${2:-}"
+
+  if [ -z "$filter" ]; then
+    kubectl get hpa -n "$namespace" -o custom-columns='NAME:.metadata.name,REFERENCE:.spec.scaleTargetRef.name,TARGETS:.status.currentMetrics[*].resource.current.averageUtilization,MINPODS:.spec.minReplicas,MAXPODS:.spec.maxReplicas,REPLICAS:.status.currentReplicas,AGE:.metadata.creationTimestamp' 2>/dev/null || {
+      printf 'khpa: no HPAs found or metrics-server not available in %s\n' "$namespace" >&2
+      return 1
+    }
+  else
+    kubectl get hpa "$filter" -n "$namespace" -o wide 2>/dev/null || {
+      printf 'khpa: HPA %s not found in %s\n' "$filter" "$namespace" >&2
+      return 1
+    }
+  fi
+}
+
+khpa-status() {
+  _kube_need kubectl || return
+  [ "$#" -ge 1 ] && [ "$#" -le 2 ] || { printf 'usage: khpa-status DEPLOYMENT [NAMESPACE]\n' >&2; return 2; }
+  local deployment="$1" namespace="${2:-$(_kube_namespace)}"
+
+  local cpu mem min max current age state limited
+  cpu=$(kubectl get hpa "$deployment" -n "$namespace" -o jsonpath='{.status.currentMetrics[?(@.resource.name=="cpu")].resource.current.averageUtilization}' 2>/dev/null || echo "N/A")
+  mem=$(kubectl get hpa "$deployment" -n "$namespace" -o jsonpath='{.status.currentMetrics[?(@.resource.name=="memory")].resource.current.averageUtilization}' 2>/dev/null || echo "N/A")
+  min=$(kubectl get hpa "$deployment" -n "$namespace" -o jsonpath='{.spec.minReplicas}' 2>/dev/null || echo "N/A")
+  max=$(kubectl get hpa "$deployment" -n "$namespace" -o jsonpath='{.spec.maxReplicas}' 2>/dev/null || echo "N/A")
+  current=$(kubectl get hpa "$deployment" -n "$namespace" -o jsonpath='{.status.currentReplicas}' 2>/dev/null || echo "N/A")
+  age=$(kubectl get hpa "$deployment" -n "$namespace" -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null || echo "N/A")
+  limited=$(kubectl get hpa "$deployment" -n "$namespace" -o jsonpath='{.status.conditions[?(@.type=="ScalingLimited")].status}' 2>/dev/null || echo "N/A")
+
+  [ "$limited" = "True" ] && state="⚠️  SCALING LIMITED" || state="✓ Normal"
+
+  printf 'HPA STATUS: %s\n\n' "$deployment"
+  printf 'State:        %s\n' "$state"
+  printf 'Replicas:     %s / %s (min %s, max %s)\n' "$current" "$current" "$min" "$max"
+  printf 'CPU:          %s %% (target 75%%)\n' "$cpu"
+  printf 'Memory:       %s %% (target 70%%)\n' "$mem"
+  printf 'Age:          %s\n' "$age"
+}
+
+khpa-detail() {
+  _kube_need kubectl || return
+  [ "$#" -ge 1 ] && [ "$#" -le 2 ] || { printf 'usage: khpa-detail DEPLOYMENT [NAMESPACE]\n' >&2; return 2; }
+  local deployment="$1" namespace="${2:-$(_kube_namespace)}"
+
+  printf '### HPA STATUS FOR %s\n' "$deployment"
+  kubectl get hpa "$deployment" -n "$namespace" -o yaml 2>/dev/null || {
+    printf 'khpa-detail: HPA %s not found in %s\n' "$deployment" "$namespace" >&2
+    return 1
+  }
+
+  printf '\n### CURRENT METRICS\n'
+  kubectl get hpa "$deployment" -n "$namespace" -o jsonpath='{range .status.currentMetrics[*]}{.type}{" - "}{.resource.name}{": "}{.resource.current.averageUtilization}{"%"}{"\n"}{end}' 2>/dev/null || true
+
+  printf '\n### SCALING CONDITIONS\n'
+  kubectl get hpa "$deployment" -n "$namespace" -o jsonpath='{range .status.conditions[*]}{.type}{" ("}{.status}{"): "}{.message}{"\n"}{end}' 2>/dev/null || true
+
+  printf '\n### POD RESOURCES\n'
+  kubectl top pods -n "$namespace" -l "app.kubernetes.io/instance=$deployment" 2>/dev/null || printf 'Metrics not available\n'
 }
 
 kunready() {

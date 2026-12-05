@@ -118,22 +118,27 @@ schedule-task 'cleanup-all' 03:00
 ## AWS CLI helpers
 
 AWS helpers wrap common CLI operations with sensible defaults and readable output.
-All functions require `aws-cli` to be installed. Run `_aws_help` for the complete
-command reference.
+They require `aws-cli`, except `aws-pro`, which only reads the clipboard.
+Run `_aws_help` for the complete command reference.
 
 Identity and configuration:
 ```bash
 aws_whoami                show current AWS account/user/role/credentials
 aws_region [REGION]       show or set AWS region
+aws-pro PROFILE           paste a credential snippet over that profile
 ```
+
+`aws-pro` does not call the AWS CLI. Copy an IAM Identity Center snippet, then run `aws-pro x`. The pasted `[name]` is renamed to `x`, and that profile in `~/.aws/credentials` is replaced. Other profiles are left in place. Add `-y` before the profile name to skip the write confirmation. After a successful update, `aws-pro` asks whether to make that profile the default for this shell. Answering yes sets `AWS_PROFILE` and `AWS_DEFAULT_PROFILE`, and clears any access keys exported in the shell so they do not override it.
 
 EKS and EC2:
 ```bash
-eks_ami KUBE_VERSION      get recommended EKS AMI ID (1.32+ supported)
-eks_ami --list            check version availability and AWS docs
-ec2_instances [TAG VAL]   list running instances (optionally filter by tag)
-ec2_start INSTANCE_ID     start EC2 instance
-ec2_stop INSTANCE_ID      stop EC2 instance
+eks_ami KUBE_VERSION [TYPE]  get recommended EKS AMI ID
+                             TYPE: amazon-linux-2023/x86_64/standard (default)
+                                   amazon-linux-2023/arm64/standard, etc.
+eks_ami --list               show AMI types and parameter format
+ec2_instances [TAG VAL]      list running instances (optionally filter by tag)
+ec2_start INSTANCE_ID        start EC2 instance
+ec2_stop INSTANCE_ID         stop EC2 instance
 ```
 
 Secrets, IAM, and encryption:
@@ -153,11 +158,13 @@ cloudformation_stack_status STACK  show CloudFormation stack status
 
 Examples:
 ```bash
-eks_ami 1.32                              # get AL2023 AMI for EKS 1.32
-ec2_instances Environment production      # list prod instances
-lambda_logs my-function                   # stream logs
-secretsmanager_get database-password      # fetch secret
-aws_region us-west-2                      # change region
+eks_ami 1.31                                                  # get x86_64 AMI for EKS 1.31
+eks_ami 1.31 amazon-linux-2023/arm64/standard               # get ARM (Graviton) AMI
+eks_ami 1.31 amazon-linux-2023/x86_64/nvidia                # get NVIDIA GPU AMI
+ec2_instances Environment production                         # list prod instances
+lambda_logs my-function                                      # stream logs
+secretsmanager_get database-password                         # fetch secret
+aws_region us-west-2                                         # change region
 ```
 
 ## Encrypted backups

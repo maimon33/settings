@@ -20,18 +20,33 @@ eks_ami() {
   fi
 
   [ "$#" -ge 1 ] && [ "$#" -le 2 ] || { printf 'usage: eks_ami KUBE_VERSION [AMI_TYPE]\n' >&2; return 2; }
-  local version="$1" ami_type="${2:-amazon-linux-2023/x86_64/standard}" region="${AWS_REGION:-$(_aws_region)}" ami
+  local version="$1" ami_type="${2:-}" region="${AWS_REGION:-$(_aws_region)}" ami
 
-  # Correct path: /aws/service/eks/optimized-ami/{version}/{ami-type}/recommended/image_id
-  ami="$(aws ssm get-parameter --name "/aws/service/eks/optimized-ami/${version}/${ami_type}/recommended/image_id" \
-    --region "$region" --query "Parameter.Value" --output text 2>/dev/null)"
-  if [ -n "$ami" ] && [ "$ami" != "None" ]; then
-    printf '%s\n' "$ami"
-    return 0
+  # If explicit ami_type provided, use it directly
+  if [ -n "$ami_type" ]; then
+    ami="$(aws ssm get-parameter --name "/aws/service/eks/optimized-ami/${version}/${ami_type}/recommended/image_id" \
+      --region "$region" --query "Parameter.Value" --output text 2>/dev/null)"
+    if [ -n "$ami" ] && [ "$ami" != "None" ]; then
+      printf '%s\n' "$ami"
+      return 0
+    fi
+    printf 'eks_ami: no AMI found for EKS %s with type %s in %s\n' "$version" "$ami_type" "$region" >&2
+    return 1
   fi
 
-  printf 'eks_ami: no AMI found for EKS %s with type %s in %s\n' "$version" "$ami_type" "$region" >&2
-  printf 'Available AMI types: amazon-linux-2023/x86_64/standard, amazon-linux-2023/arm64/standard, etc.\n' >&2
+  # No explicit type: try common naming conventions for compatibility
+  # Try: full path with arch (1.33+), then distro-only paths (1.32 and earlier)
+  for ami_type in amazon-linux-2023/x86_64/standard amazon-linux-2023 al2023 amazonlinux2023 amazon-linux-2 al2 amazonlinux2; do
+    ami="$(aws ssm get-parameter --name "/aws/service/eks/optimized-ami/${version}/${ami_type}/recommended/image_id" \
+      --region "$region" --query "Parameter.Value" --output text 2>/dev/null)"
+    if [ -n "$ami" ] && [ "$ami" != "None" ]; then
+      printf '%s\n' "$ami"
+      return 0
+    fi
+  done
+
+  printf 'eks_ami: no AMI found for EKS %s in %s\n' "$version" "$region" >&2
+  printf 'Try: eks_ami --list\n' >&2
   return 1
 }
 
@@ -163,6 +178,72 @@ cloudformation_stack_status() {
     --query 'Stacks[0].[StackName,StackStatus,CreationTime]' --output table
 }
 
+# Drop the old ~/.bash_profile alias so it cannot shadow this function.
+unalias aws-pro 2>/dev/null || true
+
+_aws_set_default_profile() {
+  local profile="$1"
+  export AWS_PROFILE="$profile"
+  export AWS_DEFAULT_PROFILE="$profile"
+  unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
+}
+
+_aws_offer_default_profile() {
+  local profile="$1" answer=""
+  [ -n "$profile" ] || return 0
+
+  if [ -t 0 ]; then
+    printf 'Set "%s" as the current default profile? [y/N] ' "$profile"
+    IFS= read -r answer || return 0
+  elif [ -t 1 ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    printf 'Set "%s" as the current default profile? [y/N] ' "$profile" > /dev/tty
+    IFS= read -r answer < /dev/tty || return 0
+  else
+    return 0
+  fi
+
+  case "$answer" in
+    y|Y|yes|YES)
+      _aws_set_default_profile "$profile"
+      printf 'Default profile is now "%s" for this shell.\n' "$profile"
+      ;;
+  esac
+}
+
+aws-pro() {
+  local repo="${SETTINGS_REPO:-}" script status_file="" status=0 profile=""
+  if [ -z "$repo" ]; then
+    repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+  fi
+  script="$repo/bin/update-aws-profile.sh"
+  if [ ! -f "$script" ]; then
+    printf 'aws-pro: missing %s\n' "$script" >&2
+    return 1
+  fi
+  if ! command -v pbpaste >/dev/null 2>&1; then
+    printf 'aws-pro: pbpaste is not available\n' >&2
+    return 127
+  fi
+
+  status_file="$(mktemp "${TMPDIR:-/tmp}/aws-pro-status.XXXXXX")" || return 1
+  (
+    set -o pipefail
+    export AWS_PRO_STATUS_FILE="$status_file"
+    pbpaste | "$script" "$@"
+  )
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    rm -f "$status_file"
+    return "$status"
+  fi
+
+  if [ -s "$status_file" ]; then
+    IFS= read -r profile < "$status_file" || profile=""
+  fi
+  rm -f "$status_file"
+  _aws_offer_default_profile "$profile"
+}
+
 _aws_help() {
   cat <<'EOF'
 AWS CLI helper utilities
@@ -170,6 +251,9 @@ AWS CLI helper utilities
 Identity and configuration
   aws_whoami                show current AWS account/user/role
   aws_region [REGION]       show or set AWS region
+  aws-pro PROFILE           replace PROFILE in ~/.aws/credentials from the clipboard
+                            The pasted [name] is renamed to PROFILE.
+                            Then offers to make PROFILE the default for this shell.
 
 EKS utilities
   eks_ami VERSION [TYPE]    get recommended AMI ID for EKS version
@@ -201,6 +285,7 @@ Lambda and CloudFormation
                             show stack status
 
 Examples:
+  aws-pro x
   eks_ami 1.32
   ec2_instances Environment production
   lambda_logs my-function

@@ -18,6 +18,15 @@ kubectl() {
   case "$*" in
     'config current-context') printf 'test-cluster\n' ;;
     'config view --minify -o jsonpath={..namespace}') printf 'test-ns' ;;
+    'config get-contexts test-cluster -o name') printf 'test-cluster\n' ;;
+    'config get-contexts old -o name') printf 'old\n' ;;
+    'config get-contexts spare -o name') printf 'spare\n' ;;
+    'config get-contexts old') printf 'CURRENT NAME CLUSTER AUTHINFO NAMESPACE\n old old-cluster old-user default\n' ;;
+    'config get-contexts spare') printf 'CURRENT NAME CLUSTER AUTHINFO NAMESPACE\n spare spare-cluster spare-user default\n' ;;
+    'config get-clusters') printf 'NAME\ncluster-a\n' ;;
+    'config get-users') printf 'NAME\nuser-a\n' ;;
+    '--context test-cluster config view --minify --flatten --raw') printf 'apiVersion: v1\ncurrent-context: test-cluster\n' ;;
+    '--context test-cluster get namespace dev') return 0 ;;
     'get namespace target') return 0 ;;
     'get deployment/api -o jsonpath={.spec.replicas}') printf '3' ;;
     get\ pods\ -n\ test-ns\ -l\ app=api*) printf 'api-abc\ttrue \n' ;;
@@ -32,6 +41,17 @@ kubectl() {
              (.metadata.uid | not) and (.metadata.resourceVersion | not) and
              (.metadata.managedFields | not) and (.status | not) and
              (.spec.clusterIP | not) and (.spec.ports[0].nodePort | not)' "$manifest" >/dev/null
+      ;;
+    'config view --flatten --raw')
+      printf 'flatten-kubeconfig=%s\n' "${KUBECONFIG:-}" >>"$TEST_LOG"
+      printf 'apiVersion: v1\nkind: Config\ncurrent-context: qa\n'
+      ;;
+    --kubeconfig=*)
+      case "$*" in
+        *' config get-contexts -o name') printf 'qa\n' ;;
+        *' config current-context') printf 'qa\n' ;;
+        *' config view') return 0 ;;
+      esac
       ;;
   esac
 }
@@ -55,6 +75,74 @@ reset_log
 kbash app=api >/dev/null
 assert_log 'get pods -n test-ns -l app=api --field-selector=status.phase=Running'
 assert_log 'exec -it pod/api-abc -- sh -c'
+
+reset_log
+context_file="$TEST_DIR/context.yaml"
+kctx export "$context_file" >/dev/null
+assert_log '--context test-cluster config view --minify --flatten --raw'
+[ "$(stat -f '%Lp' "$context_file")" = 600 ] || fail 'context export is not mode 600'
+grep -F 'current-context: test-cluster' "$context_file" >/dev/null || fail 'context export content missing'
+
+reset_log
+if kctx export "$context_file" >/dev/null 2>&1; then fail 'context export overwrote an existing file'; fi
+if grep -F 'config view --minify --flatten --raw' "$TEST_LOG" >/dev/null; then fail 'overwrite reached context export'; fi
+
+reset_log
+KUBE_AUTO_APPROVE=1 kctx rename old renamed >/dev/null
+assert_log 'config rename-context old renamed'
+
+reset_log
+KUBE_AUTO_APPROVE=1 kctx delete spare >/dev/null
+assert_log 'config delete-context spare'
+
+reset_log
+if KUBE_AUTO_APPROVE=1 kctx delete test-cluster >/dev/null 2>&1; then fail 'current context deletion succeeded'; fi
+if grep -F 'config delete-context test-cluster' "$TEST_LOG" >/dev/null; then fail 'current context deletion reached kubectl'; fi
+
+reset_log
+KUBE_AUTO_APPROVE=1 kctx namespace dev >/dev/null
+assert_log '--context test-cluster get namespace dev'
+assert_log 'config set-context test-cluster --namespace=dev'
+
+reset_log
+KUBE_AUTO_APPROVE=1 kctx create created cluster-a user-a dev >/dev/null
+assert_log 'config set-context created --cluster=cluster-a --user=user-a --namespace=dev'
+
+reset_log
+if kctx --import >/dev/null 2>"$TEST_DIR/usage.err"; then fail 'import without a file succeeded'; fi
+grep -F 'kctx --import FILE' "$TEST_DIR/usage.err" >/dev/null || fail 'import usage missing'
+if grep -F 'config view' "$TEST_LOG" >/dev/null; then fail 'import without a file called kubectl'; fi
+
+reset_log
+if kctx --import "$TEST_DIR/missing.config" >/dev/null 2>"$TEST_DIR/usage.err"; then fail 'import of missing file succeeded'; fi
+grep -F 'file not found' "$TEST_DIR/usage.err" >/dev/null || fail 'missing-file error missing'
+grep -F 'kctx --import FILE' "$TEST_DIR/usage.err" >/dev/null || fail 'missing file did not print usage'
+
+reset_log
+if kctx --not-a-command >/dev/null 2>"$TEST_DIR/usage.err"; then fail 'unknown option succeeded'; fi
+grep -F 'kctx --import FILE' "$TEST_DIR/usage.err" >/dev/null || fail 'unknown option did not print usage'
+
+reset_log
+import_src="$TEST_DIR/qa.config"
+import_dest="$TEST_DIR/kubeconfig"
+printf 'apiVersion: v1\nkind: Config\ncurrent-context: qa\n' >"$import_src"
+printf 'apiVersion: v1\nkind: Config\ncurrent-context: prod\n' >"$import_dest"
+import_before="$(cat "$import_dest")"
+if printf 'no\n' | KUBECONFIG="$import_dest" kctx --import "$import_src" >/dev/null 2>&1; then
+  fail 'cancelled import succeeded'
+fi
+if grep -F 'config view --flatten --raw' "$TEST_LOG" >/dev/null; then fail 'cancelled import reached flatten'; fi
+[ "$(cat "$import_dest")" = "$import_before" ] || fail 'cancelled import changed kubeconfig'
+
+reset_log
+KUBECONFIG="$import_dest" KUBE_AUTO_APPROVE=1 kctx --import "$import_src" >/dev/null
+import_canon="$(cd -- "$TEST_DIR" && pwd)"
+assert_log "flatten-kubeconfig=$import_canon/qa.config:$import_canon/kubeconfig"
+assert_log 'config use-context qa'
+[ "$(stat -f '%Lp' "$import_dest")" = 600 ] || fail 'imported kubeconfig is not mode 600'
+grep -F 'current-context: qa' "$import_dest" >/dev/null || fail 'import did not write merged kubeconfig'
+
+kctx help | grep -F 'kctx --import FILE' >/dev/null || fail 'kctx help missing import'
 
 reset_log
 KUBE_AUTO_APPROVE=1 kscale deployment/api 3 >/dev/null
