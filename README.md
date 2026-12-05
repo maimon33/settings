@@ -25,7 +25,8 @@ That adds this single, idempotent line to both `~/.bash_profile` and
 
 The generated profile points at this clone and loads `shell/aliases.sh`,
 `shell/functions.sh`, the Kubernetes toolkit (`shell/kubernetes.sh`), cleanup
-utilities (`shell/cleanup.sh`), and AWS helpers (`shell/aws.sh`). Add shared shell
+utilities (`shell/cleanup.sh`), AWS helpers (`shell/aws.sh`), and yt-dlp helpers
+(`shell/media.sh`). Add shared shell
 behavior to those files. Put machine-specific exports, tokens, and personal aliases
 in `~/.config/settings/local.sh`; it is deliberately outside the repository.
 Open a new shell (or run `settings-reload`) after updating the clone. The
@@ -114,6 +115,24 @@ cleanup-terraform
 schedule-task 'brew update' daily
 schedule-task 'cleanup-all' 03:00
 ```
+
+## yt-dlp helpers
+
+Every call runs with `SSL_CERT_FILE=/etc/ssl/cert.pem` and `--no-check-certificates`.
+If `yt-dlp` is not found, it is downloaded to `~/.local/bin` first.
+
+```bash
+yt ARGS...                 run yt-dlp with SSL checks off
+ytf URL                    list available formats (yt -F)
+ytget URL [FORMAT]         download; asks for format if omitted, then output folder
+                           presets: 1080-av1, 1080, best (default), audio
+yt-update                  check for and install a yt-dlp update (yt -U)
+yt-install                 download the latest yt-dlp release to ~/.local/bin
+```
+
+The output folder prompt defaults to `~/Downloads/yt`; press Enter to accept it
+or type another path. Override the default with `YT_DOWNLOAD_DIR` in
+`~/.config/settings/local.sh`. Merging video and audio streams needs `ffmpeg`.
 
 ## AWS CLI helpers
 
