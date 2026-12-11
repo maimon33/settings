@@ -12,13 +12,20 @@ _cleanup_confirm() {
 }
 
 _cleanup_count_dirs() {
-  find "$1" -maxdepth 1 -type d -name "$2" 2>/dev/null | wc -l | tr -d ' '
+  find "$1" -type d -name "$2" 2>/dev/null | wc -l | tr -d ' '
 }
 
 cleanup-cache() {
-  local count cache_dir
+  local count cache_dir full=
+
+  [ "$1" = --full ] && full=1
 
   printf 'Cache cleanup\n' >&2
+
+  if [ -n "$full" ]; then
+    printf '  ~/Library/Caches: %s (full clean: every app cache; apps rebuild them, open apps may need a restart)\n' \
+      "$(du -sh "$HOME/Library/Caches" 2>/dev/null | cut -f1)" >&2
+  fi
 
   # Home cache
   if [ -d "$HOME/.cache" ]; then
@@ -35,7 +42,96 @@ cleanup-cache() {
 
   [ -d "$HOME/.cache" ] && rm -rf "$HOME/.cache"
   find . -type d -name ".cache" -exec rm -rf {} + 2>/dev/null || true
+  [ -n "$full" ] && find "$HOME/Library/Caches" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
   printf 'Cache cleanup complete.\n'
+}
+
+cleanup-npm() {
+  if ! command -v npm >/dev/null 2>&1; then
+    printf 'npm: command not found\n' >&2
+    return 127
+  fi
+
+  printf 'npm cache: %s\n' "$(du -sh "$(npm config get cache)" 2>/dev/null | cut -f1)" >&2
+
+  _cleanup_confirm "Run npm cache clean --force?" || return
+
+  npm cache clean --force
+  printf 'npm cleanup complete.\n'
+}
+
+cleanup-app-data() {
+  local support="$HOME/Library/Application Support" claude_running=
+
+  printf 'App crash reports and Claude VM bundles\n' >&2
+  printf '  Crash reports: %s\n' \
+    "$(du -shc "$support"/*/Crashpad/pending "$support"/*/Crashpad/completed 2>/dev/null | tail -1 | cut -f1)" >&2
+
+  if pgrep -f '/Applications/Claude.app/Contents/MacOS/Claude' >/dev/null; then
+    claude_running=1
+    printf '  Claude vm_bundles: skipped, Claude is running\n' >&2
+  elif [ -d "$support/Claude/vm_bundles" ]; then
+    printf '  Claude vm_bundles: %s\n' "$(du -sh "$support/Claude/vm_bundles" | cut -f1)" >&2
+  fi
+
+  _cleanup_confirm "Delete crash reports and VM bundles?" || return
+
+  find "$support" -mindepth 4 -maxdepth 4 \( -path '*/Crashpad/pending/*' -o -path '*/Crashpad/completed/*' \) \
+    -exec rm -rf {} + 2>/dev/null
+  [ -z "$claude_running" ] && rm -rf "$support/Claude/vm_bundles"
+  printf 'App data cleanup complete.\n'
+}
+
+cleanup-chrome() {
+  local clones data="$HOME/Library/Application Support/Google/Chrome" i=0 keep= c
+
+  clones="$(dirname "$(getconf DARWIN_USER_CACHE_DIR)")/X/com.google.Chrome.code_sign_clone"
+
+  if [ "$1" != --full ]; then
+    pgrep -xq 'Google Chrome' && keep="$(ls -t "$clones" 2>/dev/null | head -1)"
+    printf 'Chrome leftover update copies: %s in %s folders\n' \
+      "$(du -sh "$clones" 2>/dev/null | cut -f1)" "$(ls "$clones" 2>/dev/null | wc -l | tr -d ' ')" >&2
+    [ -n "$keep" ] && printf '  Keeping %s (in use by running Chrome)\n' "$keep" >&2
+    printf '  Active caches are kept; use cleanup-chrome --full to delete them too.\n' >&2
+
+    _cleanup_confirm "Delete leftover Chrome update copies?" || return
+
+    for c in "$clones"/*; do
+      [ "${c##*/}" = "$keep" ] || rm -rf "$c"
+    done
+    printf 'Chrome copies cleanup complete.\n'
+    return
+  fi
+
+  printf 'Chrome full cleanup (closes Chrome, deletes all caches and open tabs/sessions, keeps profiles,\n' >&2
+  printf 'passwords, cookies, bookmarks, history, extensions and site data; tabs are NOT restored)\n' >&2
+  printf '  Leftover update copies: %s\n' "$(du -sh "$clones" 2>/dev/null | cut -f1)" >&2
+  printf '  ~/Library/Caches/Google/Chrome: %s\n' "$(du -sh "$HOME/Library/Caches/Google/Chrome" 2>/dev/null | cut -f1)" >&2
+
+  _cleanup_confirm "Close Chrome and delete its caches and sessions?" || return
+
+  osascript -e 'quit app "Google Chrome"' 2>/dev/null
+  while pgrep -xq 'Google Chrome'; do
+    i=$((i + 1))
+    [ "$i" -ge 15 ] && pkill -9 -x 'Google Chrome'
+    sleep 1
+  done
+
+  rm -rf "$clones" "$HOME/Library/Caches/Google/Chrome"
+  find "$data" -mindepth 1 -maxdepth 1 \( -name ShaderCache -o -name GrShaderCache -o -name GraphiteDawnCache \
+    -o -name GPUPersistentCache -o -name component_crx_cache -o -name extensions_crx_cache -o -name Snapshots \
+    -o -name Crashpad -o -name 'Local Traces' \) -exec rm -rf {} + 2>/dev/null
+  find "$data" -mindepth 2 -maxdepth 2 \( -name 'Code Cache' -o -name GPUCache -o -name DawnCache \
+    -o -name DawnGraphiteCache -o -name DawnWebGPUCache -o -name 'Shared Dictionary' -o -name AutofillAiModelCache \
+    -o -name optimization_guide_hint_cache_store -o -name blob_storage -o -name Sessions -o -name Sessions_Encrypted \
+    -o -name 'Session Storage' -o -name 'Current Session' -o -name 'Current Tabs' -o -name 'Last Session' \
+    -o -name 'Last Tabs' \) -exec rm -rf {} + 2>/dev/null
+  find "$data" -mindepth 3 -maxdepth 3 \( -path '*/Service Worker/CacheStorage' -o -path '*/Service Worker/ScriptCache' \) \
+    -exec rm -rf {} + 2>/dev/null
+  sed -i '' 's/"exit_type":"Crashed"/"exit_type":"Normal"/' "$data"/*/Preferences 2>/dev/null
+
+  open -a 'Google Chrome'
+  printf 'Chrome cleanup complete.\n'
 }
 
 cleanup-terraform() {
@@ -48,7 +144,7 @@ cleanup-terraform() {
   fi
 
   printf 'Found %s .terraform folder(s) in current tree:\n' "$count" >&2
-  find . -type d -name ".terraform" -maxdepth 5 -exec printf '  %s\n' {} \; >&2
+  find . -type d -name ".terraform" -exec printf '  %s\n' {} \; >&2
 
   _cleanup_confirm "Delete all .terraform folders?" || return
 
@@ -81,14 +177,14 @@ cleanup-tmp() {
   fi
 
   if [ -d "/tmp" ]; then
-    count="$(find /tmp -maxdepth 1 -type f -mtime +7 2>/dev/null | wc -l | tr -d ' ')"
-    printf '  /tmp: %s files older than 7 days\n' "$count" >&2
+    count="$(find /tmp/ -maxdepth 1 -type f -mtime +3 2>/dev/null | wc -l | tr -d ' ')"
+    printf '  /tmp: %s files older than 3 days\n' "$count" >&2
   fi
 
   _cleanup_confirm "Delete tmp files (keeps /tmp subdirs and recent files)?" || return
 
   [ -d "$HOME/tmp" ] && find "$HOME/tmp" -maxdepth 1 -type f -delete 2>/dev/null || true
-  [ -d "/tmp" ] && find /tmp -maxdepth 1 -type f -mtime +7 -delete 2>/dev/null || true
+  [ -d "/tmp" ] && find /tmp/ -maxdepth 1 -type f -mtime +3 -delete 2>/dev/null || true
 
   printf 'Tmp cleanup complete.\n'
 }
@@ -205,6 +301,8 @@ cleanup-all() {
   cleanup-terraform && printf '\n'
   cleanup-docker && printf '\n'
   cleanup-tmp && printf '\n'
+  cleanup-npm && printf '\n'
+  cleanup-app-data && printf '\n'
   printf 'All cleanups complete.\n'
 }
 
@@ -216,8 +314,13 @@ Cleanup functions (all prompt before making changes)
   cleanup-cache              delete ~/.cache and .cache folders recursively
   cleanup-terraform          find and delete .terraform folders in current tree
   cleanup-docker             run docker system prune -a
+  cleanup-cache --full       also delete ~/Library/Caches (every app cache, more extensive)
   cleanup-tmp                purge ~/tmp and old /tmp files
-  cleanup-all                run all cleanup functions
+  cleanup-npm                run npm cache clean --force
+  cleanup-app-data           delete app crash reports and Claude vm_bundles (skipped while Claude runs)
+  cleanup-all                run all cleanup functions above (cache without --full)
+  cleanup-chrome             delete leftover Chrome update copies, keep active caches (not in cleanup-all)
+  cleanup-chrome --full      also close Chrome, delete all caches and open tabs/sessions, keep profiles and saved data
 
 Utilities
   app-list                   show installed applications

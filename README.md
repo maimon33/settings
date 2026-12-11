@@ -97,8 +97,13 @@ Cleanup operations:
 cleanup-cache              delete ~/.cache and .cache folders recursively
 cleanup-terraform          find and delete .terraform folders in current tree
 cleanup-docker             run docker system prune -a
+cleanup-cache --full       also delete ~/Library/Caches (every app cache, more extensive)
 cleanup-tmp                purge ~/tmp and old /tmp files
-cleanup-all                run all cleanup functions in sequence
+cleanup-npm                run npm cache clean --force
+cleanup-app-data           delete app crash reports and Claude vm_bundles (skipped while Claude runs)
+cleanup-all                run all cleanup functions above in sequence (cache without --full)
+cleanup-chrome             delete leftover Chrome update copies, keep active caches (not in cleanup-all)
+cleanup-chrome --full      also close Chrome, delete all caches and open tabs/sessions, keep profiles and saved data
 ```
 
 Utilities and scheduling:

@@ -17,3 +17,8 @@
 ### 2026-12-05 — Add yt-dlp helpers
 - Added `shell/media.sh` + `tests/media_test.sh`: format listing, download with presets and output-folder prompt (default `~/Downloads/yt`), self-update via `yt -U`, auto-install to `~/.local/bin` if missing.
 - Open: install path not covered by tests (network download).
+
+### 2026-12-11 — Extend cleanup.sh
+- Added cleanup-npm, cleanup-app-data (all apps' Crashpad reports + Claude vm_bundles, skipped while Claude.app runs), `cleanup-cache --full` (~/Library/Caches); npm and app-data run in cleanup-all, --full does not
+- Added cleanup-chrome (not in cleanup-all): force-closes Chrome, deletes caches, sessions/tabs and leftover code_sign_clone copies; keeps profiles, passwords, cookies, history, site storage; tabs are not restored
+- Fixed: .terraform/.cache search depth, /tmp symlink not followed by find, /tmp age 7 → 3 days
